@@ -7,13 +7,14 @@ import { canLeadTransition } from "../../../packages/domain/src/stateMachine.js"
 import { consoleHtml } from "../../console/src/page.js";
 import type { IntakeService } from "./intake.js";
 import { metrics } from "./metrics.js";
-import { ConflictError, type Principal, type Store } from "./store.js";
+import { AuthError, type AuthService, type Session } from "./auth.js";
+import { ConflictError, type Store } from "./store.js";
 
 const RANK: Record<Role, number> = { VIEWER: 0, OPERATOR: 1, ADMIN: 2, OWNER: 3 };
-type Req = FastifyRequest & { rawBody?: string; who?: Principal };
+type Req = FastifyRequest & { rawBody?: string; who?: Session; token?: string };
 
-export function buildApp(deps: { store: Store; intake: IntakeService; telephony: TelephonyPort }) {
-  const { store, intake, telephony } = deps;
+export function buildApp(deps: { store: Store; intake: IntakeService; telephony: TelephonyPort; auth: AuthService }) {
+  const { store, intake, telephony, auth: authSvc } = deps;
   const app = Fastify({ logger: false });
 
   // Keep the raw body: signatures are verified over the exact bytes (spec §19).
@@ -27,6 +28,7 @@ export function buildApp(deps: { store: Store; intake: IntakeService; telephony:
 
   app.setErrorHandler((e, _req, reply) => {
     if (e instanceof ConflictError) return err(reply, 409, e.message, "Refresh and retry");
+    if (e instanceof AuthError) return err(reply, e.status, e.message, "Authentication failed");
     if ((e as { statusCode?: number }).statusCode === 400) return err(reply, 400, "VALIDATION", "Malformed request");
     // No PII or stack in responses/logs.
     console.error(JSON.stringify({ level: "error", msg: "unhandled", name: (e as Error).name, code: (e as { code?: string }).code }));
@@ -41,14 +43,39 @@ export function buildApp(deps: { store: Store; intake: IntakeService; telephony:
     return true;
   };
 
-  /** Tenant is always derived from the credential, never from input. */
-  const auth = (min: Role) => async (req: Req, reply: FastifyReply) => {
-    const p = await store.principal((req.headers.authorization ?? "").replace(/^Bearer /, ""));
-    if (!p) { await err(reply, 401, "UNAUTHENTICATED", "Invalid token"); return; }
-    if (RANK[p.role] < RANK[min]) { await err(reply, 403, "FORBIDDEN", "Insufficient role"); return; }
-    req.who = p;
+  /** Tenant and role always come from the session + membership, never from input. */
+  const auth = (min: Role, opts: { stepUp?: boolean } = {}) => async (req: Req, reply: FastifyReply) => {
+    const token = (req.headers.authorization ?? "").replace(/^Bearer /, "");
+    const s = await authSvc.resolve(token);
+    if (!s) { await err(reply, 401, "UNAUTHENTICATED", "Invalid or expired session"); return; }
+    if (RANK[s.role] < RANK[min]) { await err(reply, 403, "FORBIDDEN", "Insufficient role"); return; }
+    if (opts.stepUp && !authSvc.recentlyVerified(s)) { await err(reply, 401, "STEP_UP_REQUIRED", "Confirm with your MFA code"); return; }
+    req.who = s;
+    req.token = token;
   };
-  const who = (req: FastifyRequest) => (req as Req).who!;
+  const who = (req: FastifyRequest) => {
+    const s = (req as Req).who!;
+    return { tenant_id: s.tenant_id, role: s.role, user: s.email, user_id: s.user_id };
+  };
+
+  // ---- auth ----
+  app.post("/v1/auth/login", async (req, reply) => {
+    const b = z.object({ email: z.string().email(), password: z.string().min(1).max(200), tenant_id: z.string().uuid().optional(),
+      totp: z.string().optional() }).safeParse(req.body);
+    if (!b.success) return err(reply, 400, "VALIDATION", "email and password are required");
+    return authSvc.login(b.data);
+  });
+  app.post("/v1/auth/logout", { preHandler: auth("VIEWER") }, async (req) => {
+    await authSvc.logout((req as Req).token!);
+    return { ok: true };
+  });
+  app.post("/v1/auth/step-up", { preHandler: auth("VIEWER") }, async (req, reply) => {
+    const b = z.object({ totp: z.string() }).safeParse(req.body);
+    if (!b.success) return err(reply, 400, "VALIDATION", "totp is required");
+    await authSvc.stepUp((req as Req).token!, (req as Req).who!, b.data.totp);
+    return { ok: true };
+  });
+  app.get("/v1/auth/me", { preHandler: auth("VIEWER") }, async (req) => who(req));
 
   // ---- provider webhooks ----
   app.post("/hooks/telephony/inbound", async (req, reply) => {
@@ -131,7 +158,7 @@ export function buildApp(deps: { store: Store; intake: IntakeService; telephony:
 
   app.get("/v1/config", { preHandler: auth("ADMIN") }, async (req) => store.policy(who(req).tenant_id));
 
-  app.post("/v1/config/publish", { preHandler: auth("OWNER") }, async (req, reply) => {
+  app.post("/v1/config/publish", { preHandler: auth("OWNER", { stepUp: true }) }, async (req, reply) => {
     const p = PolicyConfig.safeParse(req.body);
     if (!p.success) return err(reply, 400, "VALIDATION", p.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "));
     await store.publishPolicy(who(req).tenant_id, p.data, who(req).user);

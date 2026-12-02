@@ -4,8 +4,9 @@ import { MockCrm } from "../packages/crm-adapter/src/index.js";
 import { PolicyConfig } from "../packages/contracts/src/index.js";
 import { decideRouting, isBusinessOpen } from "../packages/domain/src/policy.js";
 import type { MockTelephony } from "../packages/telephony-adapter/src/mock.js";
-import { AFTER_HOURS, BUSINESS_HOURS, HAPPY_PATH, policyFor, TENANT_A } from "../packages/test-fixtures/src/index.js";
-import { bootstrap, DEMO_LINE_A } from "../apps/api/src/bootstrap.js";
+import { AFTER_HOURS, BUSINESS_HOURS, HAPPY_PATH, policyFor, TENANT_A, TENANT_B } from "../packages/test-fixtures/src/index.js";
+import { bootstrap, DEMO_LINE_A, DEMO_PASSWORD, DEMO_TOTP_SECRET, DEMO_USERS } from "../apps/api/src/bootstrap.js";
+import { totpAt, totpStep } from "../apps/api/src/auth.js";
 import { type Db, openPglite } from "../apps/api/src/db.js";
 
 let ctx: Awaited<ReturnType<typeof bootstrap>>;
@@ -24,7 +25,16 @@ const call = async (lines: string[], opts: { id?: string; to?: string } = {}) =>
   for (const text of lines) replies.push((await post("/hooks/telephony/turn", { call_id: start.call_id, text })).json());
   return { start, replies, last: replies.at(-1), call: start.call_id ? await ctx.store.call(null, start.call_id) : null };
 };
-const get = (url: string, token = "demo-owner-token") => ctx.app.inject({ url, headers: { authorization: `Bearer ${token}` } });
+type Who = keyof typeof DEMO_USERS;
+let sessions: Partial<Record<Who, string>> = {};
+const code = () => totpAt(DEMO_TOTP_SECRET, totpStep(ctx.store.now()));
+const login = async (w: Who) => (await ctx.app.inject({ method: "POST", url: "/v1/auth/login",
+  payload: { email: DEMO_USERS[w], password: DEMO_PASSWORD, totp: w === "owner" || w === "admin" || w === "ownerB" ? code() : undefined } }));
+const bearer = async (w: Who) => {
+  if (!sessions[w]) { const r = await login(w); if (r.statusCode !== 200) throw new Error(`login ${w}: ${r.body}`); sessions[w] = r.json().token; }
+  return `Bearer ${sessions[w]}`;
+};
+const get = async (url: string, w: Who = "owner") => ctx.app.inject({ url, headers: { authorization: await bearer(w) } });
 const leads = async () => (await ctx.store.listLeads(TENANT_A)).rows.reverse();
 const callCount = async () => Number((await ctx.db.query("SELECT COUNT(*) n FROM call_sessions")).rows[0]!.n);
 const audits = () => ctx.store.audits(TENANT_A);
@@ -39,6 +49,7 @@ beforeEach(async () => {
   await db.query(`TRUNCATE ${tables.join(",")} CASCADE`);
   crm = new MockCrm();
   ctx = await bootstrap({ crm, db });
+  sessions = {};
   ctx.store.now = () => AFTER_HOURS;
 });
 
@@ -167,10 +178,10 @@ describe("F06 config", () => {
   });
   it("QA-10 version conflict on publish -> 409; call keeps pinned version", async () => {
     const { start } = await call([]);
-    const ok = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: "Bearer demo-owner-token" },
+    const ok = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("owner") },
       payload: { ...policyFor(DEMO_LINE_A), version: 2, service_zips: ["60603"] } });
     expect(ok.statusCode).toBe(200);
-    const stale = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: "Bearer demo-owner-token" },
+    const stale = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("owner") },
       payload: { ...policyFor(DEMO_LINE_A), version: 2 } });
     expect(stale.statusCode).toBe(409);
     expect((await getCall(start.call_id))!.policy_version).toBe(1);
@@ -186,7 +197,7 @@ describe("F07/F08 ops console + metrics", () => {
   it("QA-11 operator manual transition requires reason + version; invalid transition rejected", async () => {
     await call(["My AC is broken", "ZIP 90210", "312-555-0123", "Yes, call me back"]);
     const l = (await leads())[0]!;
-    const h = { authorization: "Bearer demo-operator-token" };
+    const h = { authorization: await bearer("operator") };
     const bad = await ctx.app.inject({ method: "PATCH", url: `/v1/leads/${l.lead_id}`, headers: h, payload: { status: "BOOKED", reason: "manual", version: 1 } });
     expect(bad.statusCode).toBe(409);
     const ok = await ctx.app.inject({ method: "PATCH", url: `/v1/leads/${l.lead_id}`, headers: h, payload: { status: "RESOLVED", reason: "called back, out of area", version: 1 } });
@@ -197,7 +208,7 @@ describe("F07/F08 ops console + metrics", () => {
   it("QA-12 metrics: numerator/denominator; requests not counted as booked", async () => {
     await call(HAPPY_PATH); await call(["I want a human"]);
     await ctx.worker.tick();
-    const m = (await get("/v1/metrics", "demo-viewer-token")).json();
+    const m = (await get("/v1/metrics", "viewer")).json();
     expect(m).toMatchObject({ eligible_inbound: 2, captured_lead_rate: { numerator: 1, denominator: 2 }, requests_created: 1, booked: 0, handoff_attempts: 1 });
   });
 });
@@ -205,10 +216,10 @@ describe("F07/F08 ops console + metrics", () => {
 describe("F09 security", () => {
   it("QA-13 tenant B cannot read tenant A leads or calls", async () => {
     const { start } = await call(HAPPY_PATH);
-    expect((await get("/v1/leads", "tenant-b-owner-token")).json().data).toHaveLength(0);
-    expect((await get(`/v1/calls/${start.call_id}`, "tenant-b-owner-token")).statusCode).toBe(404);
+    expect((await get("/v1/leads", "ownerB")).json().data).toHaveLength(0);
+    expect((await get(`/v1/calls/${start.call_id}`, "ownerB")).statusCode).toBe(404);
     const lid = (await leads())[0]!.lead_id;
-    const patch = await ctx.app.inject({ method: "PATCH", url: `/v1/leads/${lid}`, headers: { authorization: "Bearer tenant-b-owner-token" },
+    const patch = await ctx.app.inject({ method: "PATCH", url: `/v1/leads/${lid}`, headers: { authorization: await bearer("ownerB") },
       payload: { status: "RESOLVED", reason: "x-tenant", version: 1 } });
     expect(patch.statusCode).toBe(404);
   });
@@ -219,13 +230,13 @@ describe("F09 security", () => {
   });
   it("QA-14 call list redacts phone numbers; events carry no PII", async () => {
     await call(HAPPY_PATH);
-    const body = (await get("/v1/calls", "demo-operator-token")).body;
+    const body = (await get("/v1/calls", "operator")).body;
     expect(body).not.toContain("5550123\"");
     expect(JSON.stringify(await ctx.store.events(TENANT_A))).not.toContain("5550123");
   });
   it("RBAC: viewer cannot list leads; operator cannot publish config", async () => {
-    expect((await get("/v1/leads", "demo-viewer-token")).statusCode).toBe(403);
-    const r = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: "Bearer demo-operator-token" }, payload: {} });
+    expect((await get("/v1/leads", "viewer")).statusCode).toBe(403);
+    const r = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("operator") }, payload: {} });
     expect(r.statusCode).toBe(403);
   });
 });
@@ -248,7 +259,7 @@ describe("F10 runtime guard", () => {
     expect(second.call!.reason).toBe("CONCURRENCY_CAP");
   });
   it("emergency disable -> new calls bypass, audited", async () => {
-    const r = await ctx.app.inject({ method: "POST", url: "/v1/runtime/disable", headers: { authorization: "Bearer demo-owner-token" },
+    const r = await ctx.app.inject({ method: "POST", url: "/v1/runtime/disable", headers: { authorization: await bearer("owner") },
       payload: { disabled: true, reason: "P0 drill" } });
     expect(r.statusCode).toBe(200);
     expect((await call([])).call!.reason).toBe("AI_DISABLED");
@@ -311,5 +322,69 @@ describe("persistence + privacy (Postgres)", () => {
       expect(Number((await d.query("SELECT COUNT(*) n FROM call_sessions")).rows[0]!.n)).toBe(1);
       await d.close();
     } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+});
+
+describe("DEV-06 auth + MFA", () => {
+  const loginRaw = (payload: object) => ctx.app.inject({ method: "POST", url: "/v1/auth/login", payload });
+  it("wrong password -> 401; 5 failures lock the account (429)", async () => {
+    for (let i = 0; i < 5; i++) expect((await loginRaw({ email: DEMO_USERS.operator, password: "wrong-password-x" })).statusCode).toBe(401);
+    expect((await loginRaw({ email: DEMO_USERS.operator, password: DEMO_PASSWORD })).statusCode).toBe(429);
+  });
+  it("unknown email looks the same as a wrong password", async () => {
+    const r = await loginRaw({ email: "nobody@x.demo", password: DEMO_PASSWORD });
+    expect(r.statusCode).toBe(401);
+    expect(r.json().error.code).toBe("INVALID_CREDENTIALS");
+  });
+  it("OWNER/ADMIN need TOTP; a replayed code is rejected", async () => {
+    expect((await loginRaw({ email: DEMO_USERS.owner, password: DEMO_PASSWORD })).json().error.code).toBe("MFA_REQUIRED");
+    const c = code();
+    expect((await loginRaw({ email: DEMO_USERS.owner, password: DEMO_PASSWORD, totp: c })).statusCode).toBe(200);
+    expect((await loginRaw({ email: DEMO_USERS.owner, password: DEMO_PASSWORD, totp: c })).statusCode).toBe(401);
+  });
+  it("operator logs in without MFA; sessions expire and can be revoked", async () => {
+    const h = { authorization: await bearer("operator") };
+    expect((await ctx.app.inject({ url: "/v1/auth/me", headers: h })).json().role).toBe("OPERATOR");
+    await ctx.app.inject({ method: "POST", url: "/v1/auth/logout", headers: h });
+    expect((await ctx.app.inject({ url: "/v1/auth/me", headers: h })).statusCode).toBe(401);
+    sessions = {};
+    const h2 = { authorization: await bearer("operator") };
+    ctx.store.now = () => AFTER_HOURS + 13 * 3_600_000;
+    expect((await ctx.app.inject({ url: "/v1/auth/me", headers: h2 })).statusCode).toBe(401);
+  });
+  it("high-risk publish needs a recent MFA (step-up after 10 min)", async () => {
+    const h = { authorization: await bearer("owner") };
+    ctx.store.now = () => AFTER_HOURS + 11 * 60_000;
+    const pub = () => ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: h, payload: { ...policyFor(DEMO_LINE_A), version: 5 } });
+    expect((await pub()).json().error.code).toBe("STEP_UP_REQUIRED");
+    expect((await ctx.app.inject({ method: "POST", url: "/v1/auth/step-up", headers: h, payload: { totp: code() } })).statusCode).toBe(200);
+    expect((await pub()).statusCode).toBe(200);
+  });
+  it("role comes from the live membership: demotion applies immediately", async () => {
+    expect((await get("/v1/leads", "operator")).statusCode).toBe(200);
+    await db.query("UPDATE memberships SET role='VIEWER' WHERE user_id=(SELECT id FROM users WHERE email=$1)", [DEMO_USERS.operator]);
+    expect((await get("/v1/leads", "operator")).statusCode).toBe(403);
+  });
+  it("passwords and TOTP secrets are not stored in plaintext", async () => {
+    const dump = JSON.stringify((await db.query("SELECT password_hash, encode(totp_secret_enc,'escape') t FROM users")).rows);
+    expect(dump).not.toContain(DEMO_PASSWORD);
+    expect(dump).not.toContain(DEMO_TOTP_SECRET);
+  });
+});
+
+describe("DEV-07 RLS runtime role", () => {
+  it("tenant-scoped role sees only its own rows even without a WHERE tenant filter", async () => {
+    await call(HAPPY_PATH);
+    const rows = await ctx.store.scoped(TENANT_B, async (tx) => (await tx.query("SELECT * FROM leads")).rows);
+    expect(rows).toHaveLength(0);
+    const own = await ctx.store.scoped(TENANT_A, async (tx) => (await tx.query("SELECT * FROM leads")).rows);
+    expect(own).toHaveLength(1);
+  });
+  it("scoped role is read-only", async () => {
+    await call(HAPPY_PATH);
+    await expect(ctx.store.scoped(TENANT_A, (tx) => tx.query("UPDATE leads SET state='BOOKED'"))).rejects.toThrow(/permission denied/);
+  });
+  it("scoped role cannot read users or sessions", async () => {
+    await expect(ctx.store.scoped(TENANT_A, (tx) => tx.query("SELECT * FROM sessions"))).rejects.toThrow(/permission denied/);
   });
 });

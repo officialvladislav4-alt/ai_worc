@@ -9,7 +9,8 @@ Status: PROPOSED (needs CTO approval, spec §38)
   self-hosted PostgreSQL via `pg`.
 
 ## Consequences
-- Next step (DEV-07): a separate runtime DB role with `SET app.tenant_id` per request; today the app connects as the table owner, so RLS is bypassed and isolation is enforced in queries.
+- DEV-07 done: admin API reads use `SET LOCAL ROLE bigcat_tenant` + `app.tenant_id` (RLS, read-only). Webhooks and the worker run in system context as the owner and filter by tenant explicitly.
+- The DB owner needs `CREATEROLE` once so migration 002 can create `bigcat_tenant`. Verified on PostgreSQL 16 as a non-superuser.
 - Real adapters (Twilio, voice AI, Jobber/ServiceTitan) are blocked until gate G2. `bootstrap()` refuses
   to start when `ENV != LOCAL`.
 

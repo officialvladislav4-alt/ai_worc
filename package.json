@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "tsx apps/api/src/server.ts",
     "demo": "tsx apps/api/src/demo.ts",
+    "cli": "tsx apps/api/src/cli.ts",
+    "qa:synthetic": "tsx tests/synthetic/run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

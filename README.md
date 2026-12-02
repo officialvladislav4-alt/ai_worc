@@ -6,9 +6,13 @@ After-hours and overflow intake for US HVAC/plumbing, built to *Developer Spec v
 ```bash
 npm ci
 npm run demo       # synthetic calls end-to-end: inbound -> rules -> lead -> CRM mock -> operator view -> fallback
-npm test           # acceptance matrix + persistence/privacy, 35 tests (~5 s)
+npm test           # 46 tests incl. auth/MFA, RLS and the 115-call synthetic harness (~10 s)
+npm run qa:synthetic  # writes docs/qa/synthetic-report.md, exits 1 if the G3 QA gate fails
+npm run cli -- create-user <email> <tenant_id> <ROLE>   # real users; MFA enrollment for ADMIN/OWNER
 npm run typecheck
-npm run dev        # API + operator console at http://localhost:3000 (token: demo-owner-token)
+npm run dev        # API + operator console at http://localhost:3000
+# Demo sign-in (ENV=LOCAL only): owner@a.demo / demo-password-123 + TOTP from secret JBSWY3DPEHPK3PXP;
+# operator@a.demo needs no MFA.
 # Data: embedded Postgres (PGlite) by default; set PGLITE_DIR to keep it on disk,
 # or DATABASE_URL for your own PostgreSQL. Self-host: docker compose -f infra/docker-compose.yml up
 ```
@@ -26,8 +30,13 @@ npm run dev        # API + operator console at http://localhost:3000 (token: dem
 | `infra/` | Postgres migration (tested on PG16 and PGlite), self-hosted docker-compose |
 | `docs/adr` | ADR-01 and open decisions |
 | `tests/qa.test.ts` | Acceptance tests mapped to spec §30–31 |
+| `tests/synthetic/` | DEV-08 harness: 115 synthetic calls, 51 critical, global invariants, report |
+| `docs/qa/synthetic-report.md` | Latest harness report |
 
 ## What the spec guarantees that is enforced here
+- Self-hosted auth: scrypt passwords, TOTP MFA for Admin/Owner (replay-protected), lockout after 5 failures,
+  12 h revocable sessions, step-up MFA for publishing config, role read from the live membership.
+- Admin API reads run as a least-privilege DB role with Row-Level Security bound to the session's tenant.
 - Contact PII is encrypted at rest. The working dialogue is wiped when a call ends. A retention job deletes expired contacts.
 - The LLM only proposes; policy and state machines decide. Prompt-injection text cannot create a lead.
 - `REQUEST_ONLY`: the voice says "saved your request", never "booked". `BOOKED` only on authoritative CRM confirmation with CONFIRM_BOOKING.
@@ -37,7 +46,7 @@ npm run dev        # API + operator console at http://localhost:3000 (token: dem
 - Budget cap, 80% alert, concurrency cap, emergency disable and max duration all bypass to the human line.
 
 ## Not done yet (next backlog)
-- Real auth/MFA (DEV-06), 100+ synthetic-call harness (DEV-08), per-request RLS role (DEV-07).
+- Latency p95 and load tests (need real telephony), backup-restore drill (QA-20), exports endpoint.
 - Real telephony and CRM adapters on the client's own accounts: blocked by gate G2.
 
 ## GTM / CRM

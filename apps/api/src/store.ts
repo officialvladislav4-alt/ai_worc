@@ -1,11 +1,11 @@
 // Repository over PostgreSQL (spec §20, §21). Every multi-row change runs in one DB transaction:
 // state change + event (+ outbox + audit) commit together or not at all.
 import { randomUUID } from "node:crypto";
-import type { CallState, DomainEvent, Lead, PolicyConfig, Role } from "../../../packages/contracts/src/index.js";
+import type { CallState, DomainEvent, Lead, PolicyConfig } from "../../../packages/contracts/src/index.js";
 import type { Turn } from "../../../packages/domain/src/ports.js";
 import { assertCallTransition, assertLeadTransition, TERMINAL_CALL } from "../../../packages/domain/src/stateMachine.js";
 import type { Db, Row, Tx } from "./db.js";
-import { hashToken, type Vault } from "./vault.js";
+import type { Vault } from "./vault.js";
 
 export type Tenant = { id: string; name: string; status: "ACTIVE" | "DISABLED"; aiDisabled: boolean;
   budgetLimitCents: number; usedCents: number; maxConcurrent: number; retentionDays: number };
@@ -14,7 +14,6 @@ export type Call = { id: string; tenant_id: string; provider_call_id: string; po
   history: Turn[]; unclear: number; caller_phone: string | null };
 export type Operation = { id: string; tenant_id: string; aggregate_id: string; action: string;
   idem_key: string; state: "PENDING" | "RECONCILE" | "DONE" | "DEAD"; attempts: number; next_at: number };
-export type Principal = { tenant_id: string; role: Role; user: string };
 
 export class ConflictError extends Error { code = 409; }
 
@@ -57,16 +56,16 @@ export class Store {
     return row ? { ok: true as const, used: Number(row.used_cents), limit: Number(row.budget_limit_cents) } : { ok: false as const };
   }
 
-  async addToken(token: string, p: Principal) {
-    await this.db.query(`INSERT INTO api_tokens(token_hash,tenant_id,user_ref,role) VALUES ($1,$2,$3,$4)`,
-      [hashToken(token), p.tenant_id, p.user, p.role]);
-  }
-
-  async principal(token: string): Promise<Principal | null> {
-    if (!token) return null;
-    const r = (await this.db.query(`SELECT tenant_id,user_ref,role FROM api_tokens WHERE token_hash=$1 AND revoked_at IS NULL`,
-      [hashToken(token)])).rows[0];
-    return r ? { tenant_id: r.tenant_id, role: r.role, user: r.user_ref } : null;
+  /**
+   * Runs fn as the least-privilege role with RLS bound to one tenant (spec §21, §25). Even a query
+   * that forgets a tenant filter cannot see another tenant's rows.
+   */
+  async scoped<T>(tenantId: string, fn: (tx: Tx) => Promise<T>): Promise<T> {
+    return this.db.transaction(async (tx) => {
+      await tx.query("SET LOCAL ROLE bigcat_tenant");
+      await tx.query("SELECT set_config('app.tenant_id', $1, true)", [tenantId]);
+      return fn(tx);
+    });
   }
 
   async publishPolicy(tenantId: string, p: PolicyConfig, actor: string) {
@@ -114,9 +113,9 @@ export class Store {
   }
 
   async events(tenantId: string, correlationId?: string): Promise<DomainEvent[]> {
-    const r = correlationId
-      ? await this.db.query(`SELECT * FROM domain_events WHERE tenant_id=$1 AND correlation_id=$2 ORDER BY occurred_at, sequence`, [tenantId, correlationId])
-      : await this.db.query(`SELECT * FROM domain_events WHERE tenant_id=$1 ORDER BY occurred_at, sequence`, [tenantId]);
+    const r = await this.scoped(tenantId, (tx) => correlationId
+      ? tx.query(`SELECT * FROM domain_events WHERE tenant_id=$1 AND correlation_id=$2 ORDER BY occurred_at, sequence`, [tenantId, correlationId])
+      : tx.query(`SELECT * FROM domain_events WHERE tenant_id=$1 ORDER BY occurred_at, sequence`, [tenantId]));
     return r.rows.map((e) => ({ ...e, occurred_at: new Date(e.occurred_at).toISOString() })) as DomainEvent[];
   }
 
@@ -127,15 +126,15 @@ export class Store {
       [id, tenantId, this.vault.seal(data), iso(this.now() + retentionDays * 86_400_000)]);
     return id;
   }
-  private async openContact<T>(tenantId: string, ref: string | null): Promise<T | null> {
+  private async openContact<T>(tenantId: string, ref: string | null, q: Tx = this.db): Promise<T | null> {
     if (!ref) return null;
-    const r = (await this.db.query(`SELECT ciphertext FROM contact_vault WHERE tenant_id=$1 AND id=$2`, [tenantId, ref])).rows[0];
+    const r = (await q.query(`SELECT ciphertext FROM contact_vault WHERE tenant_id=$1 AND id=$2`, [tenantId, ref])).rows[0];
     return r ? this.vault.open<T>(r.ciphertext) : null;
   }
 
   // ---------- calls ----------
-  private async toCall(r: Row): Promise<Call> {
-    const caller = await this.openContact<{ phone: string }>(r.tenant_id, r.caller_ref);
+  private async toCall(r: Row, q: Tx = this.db): Promise<Call> {
+    const caller = await this.openContact<{ phone: string }>(r.tenant_id, r.caller_ref, q);
     return { id: r.id, tenant_id: r.tenant_id, provider_call_id: r.provider_call_id, policy_version: r.policy_version,
       state: r.state, reason: r.reason, started_at: new Date(r.started_at).toISOString(),
       ended_at: r.ended_at ? new Date(r.ended_at).toISOString() : null,
@@ -165,17 +164,24 @@ export class Store {
     }
   }
 
+  /** tenantId given => RLS-scoped read (admin API). null => system context (webhooks, worker). */
   async call(tenantId: string | null, id: string): Promise<Call | null> {
-    const r = tenantId
-      ? (await this.db.query(`SELECT * FROM call_sessions WHERE tenant_id=$1 AND id=$2`, [tenantId, id])).rows[0]
-      : (await this.db.query(`SELECT * FROM call_sessions WHERE id=$1`, [id])).rows[0];
+    if (tenantId) return this.scoped(tenantId, async (tx) => {
+      const r = (await tx.query(`SELECT * FROM call_sessions WHERE id=$1`, [id])).rows[0];
+      return r ? this.toCall(r, tx) : null;
+    });
+    const r = (await this.db.query(`SELECT * FROM call_sessions WHERE id=$1`, [id])).rows[0];
     return r ? this.toCall(r) : null;
   }
 
   async listCalls(tenantId: string, limit: number, offset: number) {
-    const r = await this.db.query(`SELECT * FROM call_sessions WHERE tenant_id=$1 ORDER BY started_at DESC, id LIMIT $2 OFFSET $3`,
-      [tenantId, limit + 1, offset]);
-    return { rows: await Promise.all(r.rows.slice(0, limit).map((x) => this.toCall(x))), more: r.rows.length > limit };
+    return this.scoped(tenantId, async (tx) => {
+      const r = await tx.query(`SELECT * FROM call_sessions WHERE tenant_id=$1 ORDER BY started_at DESC, id LIMIT $2 OFFSET $3`,
+        [tenantId, limit + 1, offset]);
+      const rows = [];
+      for (const x of r.rows.slice(0, limit)) rows.push(await this.toCall(x, tx));
+      return { rows, more: r.rows.length > limit };
+    });
   }
 
   /** Guarded transition: fails if another process moved the call first. */
@@ -208,8 +214,8 @@ export class Store {
   }
 
   // ---------- leads & outbox ----------
-  private async toLead(r: Row): Promise<Lead> {
-    const c = await this.openContact<{ name: string | null; phone: string | null }>(r.tenant_id, r.contact_ref);
+  private async toLead(r: Row, q: Tx = this.db): Promise<Lead> {
+    const c = await this.openContact<{ name: string | null; phone: string | null }>(r.tenant_id, r.contact_ref, q);
     return {
       lead_id: r.id, tenant_id: r.tenant_id, call_id: r.call_id, policy_version: r.policy_version,
       contact: { name: c?.name ?? null, phone_e164: c?.phone ?? null, phone_status: r.phone_status },
@@ -249,17 +255,23 @@ export class Store {
   }
 
   async lead(tenantId: string | null, id: string): Promise<Lead | null> {
-    const r = tenantId
-      ? (await this.db.query(`SELECT * FROM leads WHERE tenant_id=$1 AND id=$2`, [tenantId, id])).rows[0]
-      : (await this.db.query(`SELECT * FROM leads WHERE id=$1`, [id])).rows[0];
+    if (tenantId) return this.scoped(tenantId, async (tx) => {
+      const r = (await tx.query(`SELECT * FROM leads WHERE id=$1`, [id])).rows[0];
+      return r ? this.toLead(r, tx) : null;
+    });
+    const r = (await this.db.query(`SELECT * FROM leads WHERE id=$1`, [id])).rows[0];
     return r ? this.toLead(r) : null;
   }
 
   async listLeads(tenantId: string, opts: { state?: string; limit?: number; offset?: number } = {}) {
     const limit = opts.limit ?? 100;
-    const r = await this.db.query(`SELECT * FROM leads WHERE tenant_id=$1 AND ($2::text IS NULL OR state=$2)
-      ORDER BY created_at DESC, id LIMIT $3 OFFSET $4`, [tenantId, opts.state ?? null, limit + 1, opts.offset ?? 0]);
-    return { rows: await Promise.all(r.rows.slice(0, limit).map((x) => this.toLead(x))), more: r.rows.length > limit };
+    return this.scoped(tenantId, async (tx) => {
+      const r = await tx.query(`SELECT * FROM leads WHERE tenant_id=$1 AND ($2::text IS NULL OR state=$2)
+        ORDER BY created_at DESC, id LIMIT $3 OFFSET $4`, [tenantId, opts.state ?? null, limit + 1, opts.offset ?? 0]);
+      const rows = [];
+      for (const x of r.rows.slice(0, limit)) rows.push(await this.toLead(x, tx));
+      return { rows, more: r.rows.length > limit };
+    });
   }
 
   /** Optimistic version check + event + audit, atomically. */

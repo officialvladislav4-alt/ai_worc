@@ -9,7 +9,7 @@ export interface Db extends Tx {
   close(): Promise<void>;
 }
 
-const MIGRATIONS = ["001_init.sql"].map((f) => fileURLToPath(new URL(`../../../infra/migrations/${f}`, import.meta.url)));
+const MIGRATIONS = ["001_init.sql", "002_auth_rls.sql"].map((f) => fileURLToPath(new URL(`../../../infra/migrations/${f}`, import.meta.url)));
 
 export async function migrate(db: Db) {
   await db.query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)");
@@ -24,8 +24,19 @@ export async function migrate(db: Db) {
   }
 }
 
-const splitSql = (sql: string) =>
-  sql.split("\n").filter((l) => !l.trim().startsWith("--")).join("\n").split(";").map((s) => s.trim()).filter(Boolean);
+/** Split on top-level semicolons; keeps $$-quoted bodies (DO blocks, functions) intact. */
+export function splitSql(sql: string): string[] {
+  const out: string[] = [];
+  let cur = "", dollar = false;
+  for (const line of sql.split("\n")) {
+    if (!dollar && line.trim().startsWith("--")) continue;
+    cur += line + "\n";
+    if ((line.match(/\$\$/g) ?? []).length % 2 === 1) dollar = !dollar;
+    if (!dollar && line.trimEnd().endsWith(";")) { out.push(cur.trim().replace(/;$/, "")); cur = ""; }
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out.filter(Boolean);
+}
 
 /** Embedded Postgres (WASM): no server, no cost. Pass a directory to persist, omit for in-memory. */
 export async function openPglite(dataDir?: string): Promise<Db> {

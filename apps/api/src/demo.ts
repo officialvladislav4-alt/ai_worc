@@ -2,7 +2,8 @@
 // operator view -> fallback. Run: npm run demo
 import { AFTER_HOURS, HAPPY_PATH } from "../../../packages/test-fixtures/src/index.js";
 import type { MockTelephony } from "../../../packages/telephony-adapter/src/mock.js";
-import { bootstrap, DEMO_LINE_A } from "./bootstrap.js";
+import { totpAt, totpStep } from "./auth.js";
+import { bootstrap, DEMO_LINE_A, DEMO_PASSWORD, DEMO_TOTP_SECRET, DEMO_USERS } from "./bootstrap.js";
 
 const { app, store, worker, telephony } = await bootstrap();
 store.now = () => AFTER_HOURS;
@@ -29,7 +30,10 @@ console.log("Caller: I think I smell gas in the basement");
 const r2 = await post("/hooks/telephony/turn", { call_id: s2.call_id, text: "I think I smell gas in the basement" });
 console.log("AI :", r2.say, `[${r2.action} -> ${r2.transfer_to}]`);
 
-const leads = await app.inject({ url: "/v1/leads", headers: { authorization: "Bearer demo-operator-token" } });
-const m = await app.inject({ url: "/v1/metrics", headers: { authorization: "Bearer demo-owner-token" } });
+const login = await app.inject({ method: "POST", url: "/v1/auth/login",
+  payload: { email: DEMO_USERS.owner, password: DEMO_PASSWORD, totp: totpAt(DEMO_TOTP_SECRET, totpStep(store.now())) } });
+const auth = { authorization: `Bearer ${login.json().token}` };
+const leads = await app.inject({ url: "/v1/leads", headers: auth });
+const m = await app.inject({ url: "/v1/metrics", headers: auth });
 console.log("\n— Operator view (leads):", JSON.stringify(leads.json().data.map((l: any) => ({ status: l.status, crm: l.booking.external_id, service: l.service.type_id }))));
 console.log("— Metrics:", JSON.stringify(m.json()));
