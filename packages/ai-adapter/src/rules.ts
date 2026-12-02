@@ -1,5 +1,6 @@
-// Deterministic mock AI for LOCAL env (spec §10): no paid keys. Extracts fields from synthetic
-// caller text with simple patterns; a real provider replaces this behind AiPort after ADR-02.
+// Deterministic rule-based dialogue engine: zero cost, no external model, fully offline.
+// Extracts fields from caller text with patterns. Any future LLM adapter must stay optional and self-hostable
+// (see docs/adr/ADR-03-independence.md) and implement the same AiPort.
 import type { Extraction, PolicyConfig } from "../../contracts/src/index.js";
 import type { AiPort, Turn } from "../../domain/src/ports.js";
 
@@ -25,7 +26,7 @@ function toE164(raw: string): string | null {
   return null;
 }
 
-export class MockAi implements AiPort {
+export class RuleBasedAi implements AiPort {
   async nextTurn({ policy, history }: { policy: PolicyConfig; history: Turn[] }): Promise<Extraction> {
     const f = empty();
     let lastAsk: keyof F | "confirm" | null = null;

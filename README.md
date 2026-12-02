@@ -1,14 +1,16 @@
 # Big Cat AI Workforce: Revenue Recovery AI (MVP, gate G1)
 
 After-hours and overflow intake for US HVAC/plumbing, built to *Developer Spec v1.0*.
-**Status: local mock demo only. No real telephony, AI or CRM provider is connected.**
+**Status: G1 demo on real PostgreSQL. Telephony and CRM are mocks. No voice models (ADR-02). No recurring costs (ADR-03).**
 
 ```bash
 npm ci
 npm run demo       # synthetic calls end-to-end: inbound -> rules -> lead -> CRM mock -> operator view -> fallback
-npm test           # P0 acceptance matrix (QA-01..18 subset), 31 tests
+npm test           # acceptance matrix + persistence/privacy, 35 tests (~5 s)
 npm run typecheck
 npm run dev        # API + operator console at http://localhost:3000 (token: demo-owner-token)
+# Data: embedded Postgres (PGlite) by default; set PGLITE_DIR to keep it on disk,
+# or DATABASE_URL for your own PostgreSQL. Self-host: docker compose -f infra/docker-compose.yml up
 ```
 
 ## Layout (spec §9)
@@ -16,15 +18,17 @@ npm run dev        # API + operator console at http://localhost:3000 (token: dem
 |---|---|
 | `packages/contracts` | Zod schemas: policy config, lead, extraction, CRM result |
 | `packages/domain` | Pure logic: routing rules, call/lead state machines, qualification, ports |
-| `packages/*-adapter` | Mock AI, mock telephony (HMAC signature), manual queue and fault-injecting mock CRM |
-| `apps/api` | Orchestrator, webhooks, admin API v1 with RBAC, metrics |
+| `packages/ai-adapter` | `RuleBasedAi`: offline text dialogue engine, $0 |
+| `packages/*-adapter` | Mock telephony (HMAC signature), manual queue and fault-injecting mock CRM |
+| `apps/api` | Orchestrator, webhooks, admin API v1 with RBAC, metrics, SQL repository, AES-GCM PII vault |
 | `apps/worker` | Outbox worker: backoff, reconcile-on-unknown, DLQ |
 | `apps/console` | Operator console (desktop-first, labelled MOCK) |
-| `infra/` | Postgres migration (verified on PG16), docker-compose, `.env.example` |
+| `infra/` | Postgres migration (tested on PG16 and PGlite), self-hosted docker-compose |
 | `docs/adr` | ADR-01 and open decisions |
 | `tests/qa.test.ts` | Acceptance tests mapped to spec §30–31 |
 
 ## What the spec guarantees that is enforced here
+- Contact PII is encrypted at rest. The working dialogue is wiped when a call ends. A retention job deletes expired contacts.
 - The LLM only proposes; policy and state machines decide. Prompt-injection text cannot create a lead.
 - `REQUEST_ONLY`: the voice says "saved your request", never "booked". `BOOKED` only on authoritative CRM confirmation with CONFIRM_BOOKING.
 - A CRM timeout after a write goes to RECONCILE and a lookup by correlation key, never a blind retry. 0 duplicates in tests.
@@ -33,8 +37,8 @@ npm run dev        # API + operator console at http://localhost:3000 (token: dem
 - Budget cap, 80% alert, concurrency cap, emergency disable and max duration all bypass to the human line.
 
 ## Not done yet (next backlog)
-- `PgStore` (DEV-01/05), real auth/MFA (DEV-06), 100+ synthetic-call harness (DEV-08).
-- Real Twilio, voice AI and CRM adapters: blocked by gate G2 (prepayment, permissions, ADR-02/03).
+- Real auth/MFA (DEV-06), 100+ synthetic-call harness (DEV-08), per-request RLS role (DEV-07).
+- Real telephony and CRM adapters on the client's own accounts: blocked by gate G2.
 
 ## GTM / CRM
 - `gtm/partner_kit_P1.md`: partner offer, emails, terms.

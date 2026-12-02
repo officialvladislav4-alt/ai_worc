@@ -1,7 +1,16 @@
-# LOCAL env (spec §10): Postgres only; all external providers are mocks. No paid keys.
+# Self-hosted stack, $0 recurring: app + PostgreSQL on your own machine.
+# For the smallest setup, skip `db` and run the app alone (embedded PGlite in /data).
 services:
   db:
     image: postgres:16
-    environment: { POSTGRES_DB: bigcat, POSTGRES_USER: bigcat, POSTGRES_PASSWORD: local-only }
-    ports: ["5432:5432"]
-    volumes: ["./migrations:/docker-entrypoint-initdb.d:ro"]
+    environment: { POSTGRES_DB: bigcat, POSTGRES_USER: bigcat, POSTGRES_PASSWORD: change-me }
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  app:
+    build: ..
+    environment:
+      DATABASE_URL: postgres://bigcat:change-me@db:5432/bigcat
+      ENCRYPTION_KEY: change-me-long-random
+      TELEPHONY_SECRET_REF: change-me
+    ports: ["3000:3000"]
+    depends_on: [db]
+volumes: { pgdata: {} }

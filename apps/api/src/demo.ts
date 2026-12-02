@@ -4,7 +4,7 @@ import { AFTER_HOURS, HAPPY_PATH } from "../../../packages/test-fixtures/src/ind
 import type { MockTelephony } from "../../../packages/telephony-adapter/src/mock.js";
 import { bootstrap, DEMO_LINE_A } from "./bootstrap.js";
 
-const { app, store, worker, telephony } = bootstrap();
+const { app, store, worker, telephony } = await bootstrap();
 store.now = () => AFTER_HOURS;
 const tel = telephony as MockTelephony;
 const post = async (url: string, body: object) => {
