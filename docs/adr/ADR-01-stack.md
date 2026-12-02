@@ -15,6 +15,6 @@ Status: PROPOSED (needs CTO approval, spec §38)
   to start when `ENV != LOCAL`.
 
 ## Open decisions (owners per spec §38)
-- ADR-02 telephony + voice provider: benchmark 20+ test calls on latency, cost and privacy.
+- ADR-02 telephony + voice provider: POSTPONED. No voice models in development, see ADR-02-no-voice-models.md.
 - ADR-03 CRM: build the permission and sandbox capability matrix; the manual queue is the default.
 - ADR-04..06: hours/ZIP/disclosure wording, legal/DPA, funding gate.
