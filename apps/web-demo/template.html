@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Big Cat Intake Preview</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE work: an operations product, shown to the founder and pilot clients
+   IDEA a dispatch control room: the live call on one side, the board it feeds on the other
+   PICTURE the caller conversation as a large live panel, wired to the operator board and event tape
+   COLOUR steel panel, black ink, white surfaces, alarm red only for what needs a human
+   TYPE Inter Tight for headings and readouts, Inter for text
+   LAYOUT laptop: call panel 40% left, board 60% right; phone: title, call, board stacked */
+:root{color-scheme:light dark;--bg:light-dark(#d5dbe0,#16191c);--ink:light-dark(#0b0c0d,#eef1f3);--panel:light-dark(#fff,#20252a);--line:light-dark(#b9c1c8,#343b42);--mute:light-dark(#4d565e,#a3adb6);--red:#e8251a;--ok:light-dark(#0f7a3e,#4fd08a);--warn:light-dark(#9a5b00,#ffb547);--me:light-dark(#0b0c0d,#eef1f3);--meink:light-dark(#fff,#0b0c0d)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,b,.tile b{font-family:"Inter Tight",Inter,system-ui,sans-serif}
+header{display:flex;flex-wrap:wrap;gap:12px 24px;align-items:end;justify-content:space-between;padding:24px max(4vw,16px) 12px}
+h1{font-size:clamp(28px,3.4vw,40px);line-height:1.05;letter-spacing:-.02em;margin:0}
+header p{margin:6px 0 0;color:var(--mute);max-width:62ch}
+.note{font-size:13px;color:var(--mute);border:1px solid var(--line);background:var(--panel);padding:6px 10px;border-radius:6px}
+main{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,6fr);gap:16px;padding:8px max(4vw,16px) 32px;align-items:start}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px}
+.call{display:grid;grid-template-rows:auto minmax(0,1fr) auto auto;height:min(78vh,720px);position:sticky;top:12px}
+.bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.bar strong{font-family:"Inter Tight";font-size:18px}
+#status{font-size:13px;color:var(--mute)}
+#chat{overflow-y:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+.b{max-width:85%;padding:9px 12px;border-radius:14px;font-size:15px;line-height:1.4;white-space:pre-wrap}
+.b.ai{background:var(--bg);align-self:flex-start;border-bottom-left-radius:4px}
+.b.me{background:var(--me);color:var(--meink);align-self:flex-end;border-bottom-right-radius:4px}
+.b.sys{align-self:center;font-size:13px;color:var(--mute);background:none;text-align:center}
+@media(prefers-reduced-motion:no-preference){.b{animation:pop .18s ease-out}@keyframes pop{from{opacity:0;transform:translateY(4px)}}}
+form{display:flex;gap:8px;padding:10px;border-top:1px solid var(--line)}
+input,select{font:16px Inter,system-ui,sans-serif;color:var(--ink);background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:10px 12px;min-height:44px}
+form input{flex:1}
+button{font:600 15px Inter,system-ui,sans-serif;min-height:44px;padding:0 14px;border-radius:8px;border:1px solid var(--ink);background:var(--ink);color:var(--panel);cursor:pointer}
+button.ghost{background:transparent;color:var(--ink);border-color:var(--line)}
+button:hover{filter:brightness(1.15)}button:disabled{opacity:.4;cursor:not-allowed}
+:focus-visible{outline:3px solid var(--red);outline-offset:2px}
+.presets{display:flex;flex-wrap:wrap;gap:6px;padding:10px;border-top:1px solid var(--line)}
+.presets span{width:100%;font-size:13px;color:var(--mute)}
+.presets button{font-size:14px;min-height:40px}
+.presets button.alarm{border-color:var(--red);color:var(--red);background:transparent}
+.side{display:grid;gap:16px}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.tile{background:var(--panel);padding:12px 14px}
+.tile span{font-size:13px;color:var(--mute)}
+.tile b{display:block;font-size:clamp(24px,2.6vw,32px);line-height:1.1;font-variant-numeric:tabular-nums}
+.controls{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;padding:12px 14px}
+.controls label{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mute)}
+#clockv{font-weight:600;color:var(--ink)}
+h2{font-size:20px;margin:0;padding:12px 14px 4px}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th{white-space:nowrap;text-align:left;font-weight:600;color:var(--mute);font-size:13px;padding:8px 14px;border-bottom:1px solid var(--line)}
+td{padding:9px 14px;border-bottom:1px solid var(--line);vertical-align:top}
+td small{color:var(--mute)}
+.nw{white-space:nowrap}
+.empty{color:var(--mute);text-align:center;padding:22px}
+.chip{display:inline-block;padding:2px 8px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap;border:1px solid var(--line)}
+.s-REQUEST_CREATED{color:var(--ok);border-color:currentColor}
+.s-REVIEW_REQUIRED,.s-RECONCILE,.s-SYNC_FAILED{color:var(--red);border-color:currentColor}
+#events{list-style:none;margin:0;padding:4px 14px 12px;max-height:280px;overflow-y:auto;font-size:14px}
+#events li{display:grid;grid-template-columns:3em minmax(0,1fr);gap:8px;padding:5px 0;border-bottom:1px dashed var(--line)}
+#events time{color:var(--mute);font-variant-numeric:tabular-nums}
+#events .bad{color:var(--red)}#events .warn{color:var(--warn)}#events .ok{color:var(--ok)}
+footer{padding:0 max(4vw,16px) 32px;font-size:13px;color:var(--mute);max-width:90ch}
+@media(max-width:860px){main{grid-template-columns:minmax(0,1fr)}.call{position:static;height:min(70vh,560px)}}
+@media(max-width:600px){.tiles{grid-template-columns:repeat(2,minmax(0,1fr))}.stack thead{display:none}.stack tr{display:grid;padding-block:8px;border-bottom:1px solid var(--line)}.stack td{display:flex;justify-content:space-between;gap:12px;border:0;padding:3px 14px}.stack td::before{content:attr(data-l);color:var(--mute)}.stack td.empty{display:block}}
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>After-hours intake, live</h1>
+    <p>Text a fictional HVAC company after closing time. The assistant qualifies the job, the board on the right updates, and the CRM worker sends it on.</p>
+  </div>
+  <span class="note">Browser preview · synthetic data · no voice, no real calls</span>
+</header>
+<main>
+  <section class="card call" aria-label="Caller conversation">
+    <div class="bar"><div><strong>Caller</strong><div id="status">No active call</div></div><button id="newcall" class="ghost">New call</button></div>
+    <div id="chat" aria-live="polite"></div>
+    <form id="form"><input id="msg" autocomplete="off" placeholder="Type as the caller…" aria-label="Caller message"><button id="sendb">Send</button></form>
+    <div class="presets"><span>Play a scenario</span>
+      <button data-play="furnace" class="ghost">No heat</button><button data-play="leak" class="ghost">Water leak</button>
+      <button data-play="outside" class="ghost">Outside area</button><button data-play="human" class="ghost">Asks for a person</button>
+      <button data-play="gas" class="alarm">Gas smell</button><button data-play="inject" class="ghost">Prompt injection</button>
+    </div>
+  </section>
+  <div class="side">
+    <div class="tiles" id="tiles"></div>
+    <div class="card controls">
+      <label>Clock <button id="clock" class="ghost"><span id="clockv"></span></button></label>
+      <label for="crm">CRM behaviour <select id="crm"><option value="ok">Responds normally</option><option value="timeout">Times out after writing</option><option value="reject">Rejects requests</option></select></label>
+      <button id="worker">Run CRM worker (<span id="pending">0</span> queued)</button>
+      <button id="reset" class="ghost">Reset</button>
+    </div>
+    <section class="card">
+      <h2>Lead queue</h2>
+      <div class="scroll"><table class="stack"><thead><tr><th>Status</th><th>Call</th><th>Service</th><th>ZIP</th><th>Callback</th><th>CRM ref</th><th>Reason</th></tr></thead><tbody id="leads"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>Event log</h2>
+      <ol id="events"></ol>
+    </section>
+  </div>
+</main>
+<footer>Sample business: Synthetic Heating &amp; Air, Chicago, ZIPs 60601–60602, open weekdays 8 am–5 pm. Dialogue, routing, qualification and state rules are the production code from the repository; the server version adds PostgreSQL, sign-in with MFA and the operator API.</footer>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+<script>/*BUNDLE*/</script>
+</body>
+</html>
