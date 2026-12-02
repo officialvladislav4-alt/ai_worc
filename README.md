@@ -18,3 +18,8 @@ Twilio: SMS webhook → `POST /sms`, voice webhook для пропущених �
 1. Підключити Twilio-номер, провести перший пілот.
 2. Надіслати повідомлення в календар/CRM (Jobber/ServiceTitan), коли бронювання кваліфіковане.
 3. Імпортувати реєстри 500 партнерів і 200 акаунтів у CRM (потрібні CSV).
+
+## CRM (Google Sheets)
+- Партнери (500): https://docs.google.com/spreadsheets/d/111Jy_P-niky9fplbI__EbdY5W8WfvAZl2qn0ahSG8-U/edit
+- Корпоративні акаунти (200): https://docs.google.com/spreadsheets/d/1TZPM2szjBxHrPPT7g6zC2dRzy83iSBnFjWzK-C49Chg/edit
+- Джерело: `data/*.csv`, згенеровано `scripts/parse_registry.py` з PDF плану.
