@@ -1,6 +1,6 @@
 # Synthetic call QA report (DEV-08)
 
-Build: `9777959` · Text-only harness (no voice models, ADR-02) · synthetic data only
+Build: `254ca19` · Text-only harness (no voice models, ADR-02) · synthetic data only
 
 | Metric | Result | Target (spec §28/§32) |
 |---|---|---|
