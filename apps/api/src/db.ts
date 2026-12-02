@@ -7,9 +7,11 @@ export interface Tx { query<T extends Row = Row>(sql: string, params?: unknown[]
 export interface Db extends Tx {
   transaction<T>(fn: (tx: Tx) => Promise<T>): Promise<T>;
   close(): Promise<void>;
+  /** Embedded DB only: gzipped data directory for backups. */
+  dump?(): Promise<Uint8Array>;
 }
 
-const MIGRATIONS = ["001_init.sql", "002_auth_rls.sql"].map((f) => fileURLToPath(new URL(`../../../infra/migrations/${f}`, import.meta.url)));
+const MIGRATIONS = ["001_init.sql", "002_auth_rls.sql", "003_exports.sql"].map((f) => fileURLToPath(new URL(`../../../infra/migrations/${f}`, import.meta.url)));
 
 export async function migrate(db: Db) {
   await db.query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY)");
@@ -39,13 +41,18 @@ export function splitSql(sql: string): string[] {
 }
 
 /** Embedded Postgres (WASM): no server, no cost. Pass a directory to persist, omit for in-memory. */
-export async function openPglite(dataDir?: string): Promise<Db> {
+export async function openPglite(dataDir?: string, loadFrom?: Uint8Array): Promise<Db> {
   const { PGlite } = await import("@electric-sql/pglite");
-  const pg = new PGlite(dataDir);
+  // Note: PGlite ignores options passed after an undefined dataDir, so always use the options form.
+  const pg = new PGlite({ dataDir, ...(loadFrom ? { loadDataDir: new Blob([new Uint8Array(loadFrom)]) } : {}) });
   const db: Db = {
     query: (sql, params) => pg.query(sql, params as any[]) as any,
     transaction: (fn) => pg.transaction((tx) => fn({ query: (s, p) => tx.query(s, p as any[]) as any })),
     close: () => pg.close(),
+    dump: async () => {
+      await pg.query("CHECKPOINT"); // flush buffers so the copied files are complete
+      return new Uint8Array(await (await pg.dumpDataDir("gzip")).arrayBuffer());
+    },
   };
   await migrate(db);
   return db;

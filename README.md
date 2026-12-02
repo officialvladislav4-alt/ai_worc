@@ -33,7 +33,14 @@ npm run dev        # API + operator console at http://localhost:3000
 | `tests/synthetic/` | DEV-08 harness: 115 synthetic calls, 51 critical, global invariants, report |
 | `docs/qa/synthetic-report.md` | Latest harness report |
 
+## Live preview
+Browser preview built from the same domain code (`npm run build:preview` → `apps/web-demo/dist/index.html`):
+https://claude.ai/artifact/Jkxw1Wir9nPXz9qBesNfMD (private to the owner until shared).
+
 ## What the spec guarantees that is enforced here
+- Config lifecycle: Admin drafts (validated, server-assigned version, base check), Owner publishes with MFA step-up, rollback as a new version.
+- Owner exports: approved fields only, MFA step-up, encrypted at rest, single download, 1–60 min TTL, audited, CSV formula-injection guard.
+- Encrypted daily backups with a tested restore (`npm run backup`, `docs/runbook.md`).
 - Self-hosted auth: scrypt passwords, TOTP MFA for Admin/Owner (replay-protected), lockout after 5 failures,
   12 h revocable sessions, step-up MFA for publishing config, role read from the live membership.
 - Admin API reads run as a least-privilege DB role with Row-Level Security bound to the session's tenant.
@@ -46,7 +53,7 @@ npm run dev        # API + operator console at http://localhost:3000
 - Budget cap, 80% alert, concurrency cap, emergency disable and max duration all bypass to the human line.
 
 ## Not done yet (next backlog)
-- Latency p95 and load tests (need real telephony), backup-restore drill (QA-20), exports endpoint.
+- Latency p95 and load tests (need real telephony: gate G2).
 - Real telephony and CRM adapters on the client's own accounts: blocked by gate G2.
 
 ## GTM / CRM

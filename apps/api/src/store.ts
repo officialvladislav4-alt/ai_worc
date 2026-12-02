@@ -86,6 +86,67 @@ export class Store {
     }
   }
 
+  /** DRAFT/VALIDATED: the server assigns the version; the base must still be the active one. */
+  async createDraft(tenantId: string, p: PolicyConfig, baseVersion: number, actor: string) {
+    return this.db.transaction(async (tx) => {
+      const active = (await tx.query(`SELECT version FROM policy_versions WHERE tenant_id=$1 AND state='ACTIVE'`, [tenantId])).rows[0]?.version;
+      if (active !== baseVersion) throw new ConflictError("VERSION_CONFLICT");
+      const next = Number((await tx.query(`SELECT COALESCE(MAX(version),0)+1 v FROM policy_versions WHERE tenant_id=$1`, [tenantId])).rows[0]!.v);
+      const payload = { ...p, version: next };
+      await tx.query(`INSERT INTO policy_versions(tenant_id,version,payload,state,base_version,created_by,created_at) VALUES ($1,$2,$3,'VALIDATED',$4,$5,$6)`,
+        [tenantId, next, JSON.stringify(payload), baseVersion, actor, iso(this.now())]);
+      await this.auditTx(tx, actor, tenantId, "policy.draft", `v${next}`, `base v${baseVersion}`);
+      return next;
+    });
+  }
+
+  /** VALIDATED -> ACTIVE atomically; refuses if another version went live since the draft was made. */
+  async publishDraft(tenantId: string, version: number, actor: string) {
+    try {
+      await this.db.transaction(async (tx) => {
+        const d = (await tx.query(`SELECT * FROM policy_versions WHERE tenant_id=$1 AND version=$2 FOR UPDATE`, [tenantId, version])).rows[0];
+        if (!d || d.state !== "VALIDATED") throw new ConflictError("NOT_PUBLISHABLE");
+        const active = (await tx.query(`SELECT version FROM policy_versions WHERE tenant_id=$1 AND state='ACTIVE'`, [tenantId])).rows[0]?.version;
+        if (active !== d.base_version) throw new ConflictError("VERSION_CONFLICT");
+        const p: PolicyConfig = typeof d.payload === "string" ? JSON.parse(d.payload) : d.payload;
+        await tx.query(`UPDATE policy_versions SET state='RETIRED' WHERE tenant_id=$1 AND state='ACTIVE'`, [tenantId]);
+        await tx.query(`UPDATE policy_versions SET state='ACTIVE', approved_by=$3 WHERE tenant_id=$1 AND version=$2`, [tenantId, version, actor]);
+        await tx.query(`DELETE FROM phone_routes WHERE tenant_id=$1`, [tenantId]);
+        await tx.query(`INSERT INTO phone_routes(e164,tenant_id) VALUES ($1,$2)`, [p.inbound_number, tenantId]);
+        await this.auditTx(tx, actor, tenantId, "policy.publish", `v${version}`, `approved; was v${active}`);
+      });
+    } catch (e) {
+      if (isUnique(e)) throw new ConflictError("NUMBER_IN_USE");
+      throw e;
+    }
+  }
+
+  async policyVersions(tenantId: string) {
+    return (await this.db.query(`SELECT version, state, base_version, created_by, approved_by, created_at FROM policy_versions
+      WHERE tenant_id=$1 ORDER BY version DESC`, [tenantId])).rows;
+  }
+
+  // ---------- exports ----------
+  async createExport(tenantId: string, actor: string, fields: string[], csv: string, rows: number, ttlMs: number) {
+    const id = randomUUID();
+    await this.db.query(`INSERT INTO exports(id,tenant_id,user_ref,fields,row_count,payload_enc,created_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+      [id, tenantId, actor, fields.join(","), rows, this.vault.seal({ csv }), iso(this.now()), iso(this.now() + ttlMs)]);
+    await this.audit(actor, tenantId, "export.create", id, `${rows} rows; fields=${fields.join(",")}`);
+    return { id, expires_at: iso(this.now() + ttlMs) };
+  }
+
+  /** Single use: the payload is wiped on first download or after expiry. */
+  async takeExport(tenantId: string, id: string, actor: string): Promise<string | null> {
+    return this.db.transaction(async (tx) => {
+      const r = (await tx.query(`SELECT payload_enc p FROM exports WHERE tenant_id=$1 AND id=$2
+        AND payload_enc IS NOT NULL AND expires_at > $3 FOR UPDATE`, [tenantId, id, iso(this.now())])).rows[0];
+      if (r) await tx.query(`UPDATE exports SET payload_enc=NULL, downloaded_at=$2 WHERE id=$1`, [id, iso(this.now())]);
+      if (!r?.p) return null;
+      await this.auditTx(tx, actor, tenantId, "export.download", id, "OK");
+      return this.vault.open<{ csv: string }>(r.p).csv;
+    });
+  }
+
   async policy(tenantId: string, version?: number | null): Promise<PolicyConfig | null> {
     const r = version == null
       ? await this.db.query(`SELECT payload FROM policy_versions WHERE tenant_id=$1 AND state='ACTIVE'`, [tenantId])
@@ -325,6 +386,7 @@ export class Store {
       const now = iso(this.now());
       await tx.query(`UPDATE leads SET contact_ref=NULL WHERE contact_ref IN (SELECT id FROM contact_vault WHERE expires_at <= $1)`, [now]);
       await tx.query(`UPDATE call_sessions SET caller_ref=NULL WHERE caller_ref IN (SELECT id FROM contact_vault WHERE expires_at <= $1)`, [now]);
+      await tx.query(`UPDATE exports SET payload_enc=NULL WHERE expires_at <= $1`, [now]);
       const r = await tx.query(`DELETE FROM contact_vault WHERE expires_at <= $1 RETURNING id`, [now]);
       return r.rows.length;
     });

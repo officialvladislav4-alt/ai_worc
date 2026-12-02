@@ -8,6 +8,9 @@ import { AFTER_HOURS, BUSINESS_HOURS, HAPPY_PATH, policyFor, TENANT_A, TENANT_B 
 import { bootstrap, DEMO_LINE_A, DEMO_PASSWORD, DEMO_TOTP_SECRET, DEMO_USERS } from "../apps/api/src/bootstrap.js";
 import { totpAt, totpStep } from "../apps/api/src/auth.js";
 import { type Db, openPglite } from "../apps/api/src/db.js";
+import { csvCell } from "../apps/api/src/app.js";
+import { createBackup, readBackup, restoreBackup, tableCounts } from "../apps/api/src/backup.js";
+import { Vault } from "../apps/api/src/vault.js";
 
 let ctx: Awaited<ReturnType<typeof bootstrap>>;
 
@@ -34,6 +37,8 @@ const bearer = async (w: Who) => {
   if (!sessions[w]) { const r = await login(w); if (r.statusCode !== 200) throw new Error(`login ${w}: ${r.body}`); sessions[w] = r.json().token; }
   return `Bearer ${sessions[w]}`;
 };
+const draft = async (config: object, base: number) => ctx.app.inject({ method: "POST", url: "/v1/config/drafts",
+  headers: { authorization: await bearer("admin") }, payload: { base_version: base, config } });
 const get = async (url: string, w: Who = "owner") => ctx.app.inject({ url, headers: { authorization: await bearer(w) } });
 const leads = async () => (await ctx.store.listLeads(TENANT_A)).rows.reverse();
 const callCount = async () => Number((await ctx.db.query("SELECT COUNT(*) n FROM call_sessions")).rows[0]!.n);
@@ -178,12 +183,14 @@ describe("F06 config", () => {
   });
   it("QA-10 version conflict on publish -> 409; call keeps pinned version", async () => {
     const { start } = await call([]);
-    const ok = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("owner") },
-      payload: { ...policyFor(DEMO_LINE_A), version: 2, service_zips: ["60603"] } });
-    expect(ok.statusCode).toBe(200);
-    const stale = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("owner") },
-      payload: { ...policyFor(DEMO_LINE_A), version: 2 } });
-    expect(stale.statusCode).toBe(409);
+    const h = { authorization: await bearer("owner") };
+    const d1 = (await draft({ ...policyFor(DEMO_LINE_A), service_zips: ["60603"] }, 1)).json();
+    const d2 = (await draft(policyFor(DEMO_LINE_A), 1)).json(); // made from the same base
+    expect([d1.version, d2.version]).toEqual([2, 3]);
+    expect((await ctx.app.inject({ method: "POST", url: "/v1/config/2/publish", headers: h })).statusCode).toBe(200);
+    const stale = await ctx.app.inject({ method: "POST", url: "/v1/config/3/publish", headers: h });
+    expect(stale.statusCode).toBe(409); // its base (v1) is no longer active
+    expect((await draft(policyFor(DEMO_LINE_A), 1)).statusCode).toBe(409);
     expect((await getCall(start.call_id))!.policy_version).toBe(1);
   });
   it("empty service catalog denies booking", () => {
@@ -236,7 +243,7 @@ describe("F09 security", () => {
   });
   it("RBAC: viewer cannot list leads; operator cannot publish config", async () => {
     expect((await get("/v1/leads", "viewer")).statusCode).toBe(403);
-    const r = await ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: { authorization: await bearer("operator") }, payload: {} });
+    const r = await ctx.app.inject({ method: "POST", url: "/v1/config/drafts", headers: { authorization: await bearer("operator") }, payload: {} });
     expect(r.statusCode).toBe(403);
   });
 });
@@ -355,7 +362,8 @@ describe("DEV-06 auth + MFA", () => {
   it("high-risk publish needs a recent MFA (step-up after 10 min)", async () => {
     const h = { authorization: await bearer("owner") };
     ctx.store.now = () => AFTER_HOURS + 11 * 60_000;
-    const pub = () => ctx.app.inject({ method: "POST", url: "/v1/config/publish", headers: h, payload: { ...policyFor(DEMO_LINE_A), version: 5 } });
+    expect((await draft(policyFor(DEMO_LINE_A), 1)).statusCode).toBe(200);
+    const pub = () => ctx.app.inject({ method: "POST", url: "/v1/config/2/publish", headers: h });
     expect((await pub()).json().error.code).toBe("STEP_UP_REQUIRED");
     expect((await ctx.app.inject({ method: "POST", url: "/v1/auth/step-up", headers: h, payload: { totp: code() } })).statusCode).toBe(200);
     expect((await pub()).statusCode).toBe(200);
@@ -387,4 +395,65 @@ describe("DEV-07 RLS runtime role", () => {
   it("scoped role cannot read users or sessions", async () => {
     await expect(ctx.store.scoped(TENANT_A, (tx) => tx.query("SELECT * FROM sessions"))).rejects.toThrow(/permission denied/);
   });
+});
+
+describe("config lifecycle, exports, backups", () => {
+  it("admin drafts are validated server-side; loop route rejected; admin cannot publish", async () => {
+    const bad = await draft({ ...policyFor(DEMO_LINE_A), fallback_number: DEMO_LINE_A }, 1);
+    expect(bad.statusCode).toBe(400);
+    expect((await draft(policyFor(DEMO_LINE_A), 1)).statusCode).toBe(200);
+    const r = await ctx.app.inject({ method: "POST", url: "/v1/config/2/publish", headers: { authorization: await bearer("admin") } });
+    expect(r.statusCode).toBe(403);
+  });
+  it("rollback creates a new version with the old payload; running call keeps its pinned version", async () => {
+    const h = { authorization: await bearer("owner") };
+    await draft({ ...policyFor(DEMO_LINE_A), service_zips: ["60699"] }, 1);
+    await ctx.app.inject({ method: "POST", url: "/v1/config/2/publish", headers: h });
+    const rb = (await ctx.app.inject({ method: "POST", url: "/v1/config/rollback", headers: h, payload: { to_version: 1 } })).json();
+    expect(rb).toMatchObject({ version: 3, restored_from: 1 });
+    expect((await ctx.store.policy(TENANT_A))!.service_zips).toEqual(["60601", "60602"]);
+    const states = (await ctx.store.policyVersions(TENANT_A)).map((v) => `${v.version}:${v.state}`);
+    expect(states).toEqual(["3:ACTIVE", "2:RETIRED", "1:RETIRED"]);
+  });
+  it("export: owner + step-up, approved fields only, single download, expires", async () => {
+    await call(HAPPY_PATH);
+    const h = { authorization: await bearer("owner") };
+    expect((await ctx.app.inject({ method: "POST", url: "/v1/exports", headers: h, payload: { fields: ["password_hash"] } })).statusCode).toBe(400);
+    const e = (await ctx.app.inject({ method: "POST", url: "/v1/exports", headers: h, payload: { fields: ["service", "zip", "callback_phone"] } })).json();
+    expect(e.rows).toBe(1);
+    const dl = await ctx.app.inject({ url: `/v1/exports/${e.export_id}`, headers: h });
+    expect(dl.body).toBe("service,zip,callback_phone\nhvac_repair,60601,+13125550123\n");
+    expect((await ctx.app.inject({ url: `/v1/exports/${e.export_id}`, headers: h })).statusCode).toBe(404);
+    const e2 = (await ctx.app.inject({ method: "POST", url: "/v1/exports", headers: h, payload: { fields: ["zip"], ttl_minutes: 1 } })).json();
+    ctx.store.now = () => AFTER_HOURS + 2 * 60_000;
+    expect((await ctx.app.inject({ url: `/v1/exports/${e2.export_id}`, headers: h })).statusCode).toBe(404);
+    expect((await audits()).filter((a) => a.action.startsWith("export.")).length).toBe(3);
+  });
+  it("export: operator and other tenants are refused", async () => {
+    const e = (await ctx.app.inject({ method: "POST", url: "/v1/exports", headers: { authorization: await bearer("owner") }, payload: { fields: ["zip"] } })).json();
+    expect((await ctx.app.inject({ method: "POST", url: "/v1/exports", headers: { authorization: await bearer("operator") }, payload: { fields: ["zip"] } })).statusCode).toBe(403);
+    expect((await ctx.app.inject({ url: `/v1/exports/${e.export_id}`, headers: { authorization: await bearer("ownerB") } })).statusCode).toBe(404);
+  });
+  it("CSV cells are escaped and formula injection is neutralised", () => {
+    expect(csvCell("=HYPERLINK(1)")).toBe("'=HYPERLINK(1)");
+    expect(csvCell("+13125550123")).toBe("+13125550123");
+    expect(csvCell('a,"b"')).toBe('"a,""b"""');
+  });
+  it("QA-20 backup drill: encrypted backup restores with identical row counts; wrong key fails", async () => {
+    const { mkdtempSync, rmSync, readFileSync } = await import("node:fs");
+    const { tmpdir } = await import("node:os");
+    await call(HAPPY_PATH); await call(["I want a human"]);
+    const dir = mkdtempSync(`${tmpdir()}/bigcat-bk-`);
+    try {
+      const vault = new Vault("local-dev-only-key");
+      const b = await createBackup(db, vault, dir);
+      expect(readFileSync(b.file).toString("latin1")).not.toContain("5550123");
+      const restored = (await restoreBackup(b.file, vault))!;
+      expect(await tableCounts(restored)).toEqual(await tableCounts(db));
+      const again = await bootstrap({ db: restored, crm, seed: false });
+      expect((await again.store.listLeads(TENANT_A)).rows[0]!.contact.phone_e164).toBe("+13125550123");
+      await restored.close();
+      expect(() => readBackup(b.file, new Vault("wrong-key"))).toThrow();
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }, 60_000);
 });

@@ -7,6 +7,7 @@
     "demo": "tsx apps/api/src/demo.ts",
     "cli": "tsx apps/api/src/cli.ts",
     "build:preview": "node apps/web-demo/build.mjs",
+    "backup": "tsx apps/api/src/backup-cli.ts",
     "qa:synthetic": "tsx tests/synthetic/run.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
